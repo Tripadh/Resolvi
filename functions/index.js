@@ -2,11 +2,12 @@
  * Imports
  *************************************************/
 const admin = require("firebase-admin");
-const OpenAI = require("openai");
+const { GoogleGenerativeAI } = require("@google/generative-ai");
+const functions = require("firebase-functions");
 
 const { onRequest, onCall, HttpsError } = require("firebase-functions/v2/https");
 const { onValueCreated } = require("firebase-functions/v2/database");
-const { defineString } = require("firebase-functions/params");
+const { defineSecret } = require("firebase-functions/params");
 
 /*************************************************
  * Firebase Init
@@ -14,25 +15,73 @@ const { defineString } = require("firebase-functions/params");
 admin.initializeApp();
 
 /*************************************************
- * Secrets (Firebase Params)
+ * Define Secrets (for v2 functions)
  *************************************************/
-const OPENAI_API_KEY = defineString("OPENAI_API_KEY");
+const geminiApiKey = defineSecret("GEMINI_API_KEY");
+
+/*************************************************
+ * Get Gemini API Key from Firebase config
+ *************************************************/
+const getGeminiKey = () => {
+  // For v2 functions, try secrets first, then environment variables, then config
+  const key = 
+    geminiApiKey.value() ||
+    process.env.GEMINI_API_KEY || 
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY ||
+    functions.config()?.gemini?.key ||
+    functions.config()?.google?.generative_ai?.api_key;
+    
+  if (!key) {
+    console.error("❌ GEMINI_API_KEY not found in secrets, environment, or config");
+    console.error("Available env vars:", Object.keys(process.env).filter(k => k.includes('GEMINI') || k.includes('GENERATIVE')));
+    throw new Error("Gemini API key is not configured. Please set GEMINI_API_KEY secret using: firebase functions:secrets:set GEMINI_API_KEY");
+  }
+  return key;
+};
 
 /*************************************************
  * Health Check (CONFIRMED)
  *************************************************/
-exports.testPing = onRequest((req, res) => {
-  res.send("✅ Functions are alive");
-});
+exports.testPing = onRequest(
+  { 
+    region: "europe-west1",
+    cors: true,
+    memory: "256MiB",
+    timeoutSeconds: 60,
+    maxInstances: 10
+  },
+  (req, res) => {
+    res.set("Access-Control-Allow-Origin", "*");
+    res.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.set("Access-Control-Allow-Headers", "Content-Type");
+    
+    if (req.method === "OPTIONS") {
+      res.status(204).send("");
+      return;
+    }
+    
+    res.json({ 
+      status: "success",
+      message: "✅ Functions are alive",
+      timestamp: new Date().toISOString(),
+      region: "europe-west1"
+    });
+  }
+);
 
 /*************************************************
- * Helper: Analyze complaint with OpenAI
+ * Helper: Analyze complaint with Gemini AI
  *************************************************/
 async function analyzeComplaintWithAI(title, description) {
   try {
-    const openai = new OpenAI({
-      apiKey: OPENAI_API_KEY.value(),
-    });
+    const apiKey = getGeminiKey();
+    if (!apiKey) {
+      console.error("❌ Gemini API key is missing");
+      return null;
+    }
+    
+    const genAI = new GoogleGenerativeAI(apiKey);
+    const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
 
     const prompt = `
 You are an AI assistant helping customer support managers.
@@ -62,25 +111,37 @@ Respond ONLY with JSON in this format:
 }
 `;
 
-    const response = await openai.chat.completions.create({
-      model: "gpt-4o-mini",
-      messages: [
-        { role: "system", content: "You are a helpful AI assistant." },
-        { role: "user", content: prompt },
-      ],
-      temperature: 0.2,
-    });
+    const result = await model.generateContent(prompt);
+    const response = await result.response;
+    const rawText = response.text();
 
-    const rawText = response.choices[0].message.content;
-
-    const cleaned = rawText
+    // Clean up JSON response
+    let cleaned = rawText
       .replace(/```json/g, "")
       .replace(/```/g, "")
+      .replace(/^[^{]*/, "") // Remove any text before first {
+      .replace(/[^}]*$/, "") // Remove any text after last }
       .trim();
 
-    return JSON.parse(cleaned);
+    // Try to parse JSON
+    try {
+      const parsed = JSON.parse(cleaned);
+      
+      // Validate required fields
+      if (!parsed.summary || !parsed.category || !parsed.emotion || !parsed.priority) {
+        console.error("❌ Invalid AI response structure:", parsed);
+        return null;
+      }
+      
+      return parsed;
+    } catch (parseError) {
+      console.error("❌ Failed to parse AI response:", parseError);
+      console.error("Raw response:", rawText);
+      return null;
+    }
   } catch (error) {
-    console.error("❌ OpenAI analysis failed:", error);
+    console.error("❌ Gemini analysis failed:", error);
+    console.error("Error details:", error.message, error.stack);
     return null;
   }
 }
@@ -93,6 +154,10 @@ exports.onComplaintCreated = onValueCreated(
     ref: "/complaints/{complaintId}",
     region: "europe-west1",
     instance: "ai-complaint-analyzer-d0bc1-default-rtdb",
+    memory: "512MiB",
+    timeoutSeconds: 300,
+    maxInstances: 10,
+    secrets: [geminiApiKey]
   },
   async (event) => {
     const complaintId = event.params.complaintId;
@@ -108,7 +173,10 @@ exports.onComplaintCreated = onValueCreated(
       complaint.description
     );
 
-    if (!aiAnalysis) return;
+    if (!aiAnalysis) {
+      console.error("❌ Failed to analyze complaint:", complaintId);
+      return;
+    }
 
     await admin
       .database()
@@ -126,12 +194,21 @@ exports.onComplaintCreated = onValueCreated(
  * Callable Function: Manual Re-analysis
  *************************************************/
 exports.reanalyzeComplaint = onCall(
-  { region: "europe-west1" },
+  { 
+    region: "europe-west1",
+    cors: true,
+    memory: "512MiB",
+    timeoutSeconds: 300,
+    maxInstances: 10,
+    secrets: [geminiApiKey]
+  },
   async (request) => {
     console.log("🔄 Manual re-analysis called");
+    console.log("Request data:", request.data);
 
     const complaintId = request.data?.complaintId;
     if (!complaintId) {
+      console.error("❌ Missing complaintId in request");
       throw new HttpsError("invalid-argument", "complaintId is required");
     }
 
