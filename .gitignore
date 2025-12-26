@@ -30,6 +30,7 @@ dist-ssr
 .env.test.local
 .env.production.local
 .env*.local
+functions/.env*
 *.pem
 *.key
 

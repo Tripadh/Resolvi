@@ -1,41 +1,37 @@
-const { onValueCreated } = require("firebase-functions/v2/database");
-const { onCall, HttpsError } = require("firebase-functions/v2/https");
-const { GoogleGenerativeAI } = require("@google/generative-ai");
-const { defineString } = require("firebase-functions/params");
+/*************************************************
+ * Imports
+ *************************************************/
 const admin = require("firebase-admin");
+const OpenAI = require("openai");
 
+const { onRequest, onCall, HttpsError } = require("firebase-functions/v2/https");
+const { onValueCreated } = require("firebase-functions/v2/database");
+const { defineString } = require("firebase-functions/params");
+
+/*************************************************
+ * Firebase Init
+ *************************************************/
 admin.initializeApp();
 
-/* 🔐 Gemini API Key */
-const GEMINI_API_KEY = defineString("GEMINI_API_KEY");
+/*************************************************
+ * Secrets (Firebase Params)
+ *************************************************/
+const OPENAI_API_KEY = defineString("OPENAI_API_KEY");
 
-/* ======================================================
-   Helper: Safely extract JSON from Gemini response
-====================================================== */
-function extractJSON(text) {
+/*************************************************
+ * Health Check (CONFIRMED)
+ *************************************************/
+exports.testPing = onRequest((req, res) => {
+  res.send("✅ Functions are alive");
+});
+
+/*************************************************
+ * Helper: Analyze complaint with OpenAI
+ *************************************************/
+async function analyzeComplaintWithAI(title, description) {
   try {
-    const cleaned = text
-      .replace(/```json/g, "")
-      .replace(/```/g, "")
-      .trim();
-
-    return JSON.parse(cleaned);
-  } catch (err) {
-    console.error("❌ JSON parse failed. Raw text:", text);
-    return null;
-  }
-}
-
-/* ======================================================
-   Helper: Analyze complaint with Gemini
-   ✅ STABLE MODEL: gemini-1.0-pro (verified working)
-====================================================== */
-async function analyzeComplaintWithGemini(title, description) {
-  try {
-    const genAI = new GoogleGenerativeAI(GEMINI_API_KEY.value());
-
-    const model = genAI.getGenerativeModel({
-      model: "gemini-1.0-pro",
+    const openai = new OpenAI({
+      apiKey: OPENAI_API_KEY.value(),
     });
 
     const prompt = `
@@ -66,34 +62,75 @@ Respond ONLY with JSON in this format:
 }
 `;
 
-    const result = await model.generateContent(prompt);
-    const rawText = result.response.text();
+    const response = await openai.chat.completions.create({
+      model: "gpt-4o-mini",
+      messages: [
+        { role: "system", content: "You are a helpful AI assistant." },
+        { role: "user", content: prompt },
+      ],
+      temperature: 0.2,
+    });
 
-    console.log("🤖 Gemini raw output:", rawText);
+    const rawText = response.choices[0].message.content;
 
-    const parsed = extractJSON(rawText);
-    if (!parsed) {
-      throw new Error("Gemini returned invalid JSON");
-    }
+    const cleaned = rawText
+      .replace(/```json/g, "")
+      .replace(/```/g, "")
+      .trim();
 
-    return parsed;
+    return JSON.parse(cleaned);
   } catch (error) {
-    console.error("❌ Gemini call failed:", error.message);
-    return null; // IMPORTANT: do NOT throw
+    console.error("❌ OpenAI analysis failed:", error);
+    return null;
   }
 }
 
-/* ======================================================
-   Callable Function: Re-analyze Complaint
-   ✅ Correct way (NO fetch, NO CORS issues)
-====================================================== */
+/*************************************************
+ * RTDB Trigger: Auto analyze on new complaint
+ *************************************************/
+exports.onComplaintCreated = onValueCreated(
+  {
+    ref: "/complaints/{complaintId}",
+    region: "europe-west1",
+    instance: "ai-complaint-analyzer-d0bc1-default-rtdb",
+  },
+  async (event) => {
+    const complaintId = event.params.complaintId;
+    const complaint = event.data.val();
+
+    console.log("🔥 New complaint detected:", complaintId);
+
+    if (!complaint?.title || !complaint?.description) return;
+    if (complaint.aiAnalysis) return;
+
+    const aiAnalysis = await analyzeComplaintWithAI(
+      complaint.title,
+      complaint.description
+    );
+
+    if (!aiAnalysis) return;
+
+    await admin
+      .database()
+      .ref(`complaints/${complaintId}/aiAnalysis`)
+      .set({
+        ...aiAnalysis,
+        analyzedAt: Date.now(),
+      });
+
+    console.log("✅ Auto analysis saved");
+  }
+);
+
+/*************************************************
+ * Callable Function: Manual Re-analysis
+ *************************************************/
 exports.reanalyzeComplaint = onCall(
   { region: "europe-west1" },
   async (request) => {
+    console.log("🔄 Manual re-analysis called");
+
     const complaintId = request.data?.complaintId;
-
-    console.log("🔄 Re-analyze request:", request.data);
-
     if (!complaintId) {
       throw new HttpsError("invalid-argument", "complaintId is required");
     }
@@ -109,15 +146,6 @@ exports.reanalyzeComplaint = onCall(
 
     const complaint = snap.val();
 
-    // ✅ Guard: prevent repeated Gemini calls
-    if (complaint.aiAnalysis && complaint.aiAnalysis.summary) {
-      return {
-        success: true,
-        aiAnalysis: complaint.aiAnalysis,
-        cached: true,
-      };
-    }
-
     if (!complaint.title || !complaint.description) {
       throw new HttpsError(
         "invalid-argument",
@@ -125,7 +153,7 @@ exports.reanalyzeComplaint = onCall(
       );
     }
 
-    const aiAnalysis = await analyzeComplaintWithGemini(
+    const aiAnalysis = await analyzeComplaintWithAI(
       complaint.title,
       complaint.description
     );
@@ -133,7 +161,7 @@ exports.reanalyzeComplaint = onCall(
     if (!aiAnalysis) {
       throw new HttpsError(
         "resource-exhausted",
-        "AI quota exceeded or invalid response. Please retry later."
+        "AI analysis failed. Try again later."
       );
     }
 
@@ -145,56 +173,6 @@ exports.reanalyzeComplaint = onCall(
         analyzedAt: Date.now(),
       });
 
-    console.log("✅ Re-analysis saved");
-
     return { success: true, aiAnalysis };
-  }
-);
-
-/* ======================================================
-   Trigger: Auto analyze on new complaint
-====================================================== */
-exports.onComplaintCreated = onValueCreated(
-  {
-    ref: "/complaints/{complaintId}",
-    region: "europe-west1",
-    instance: "ai-complaint-analyzer-d0bc1-default-rtdb",
-  },
-  async (event) => {
-    const complaintId = event.params.complaintId;
-    const complaint = event.data.val();
-
-    console.log("🔥 New complaint detected:", complaintId);
-
-    if (!complaint?.title || !complaint?.description) {
-      console.warn("⚠️ Missing title/description");
-      return;
-    }
-
-    // ✅ Guard: prevent duplicate Gemini calls
-    if (complaint.aiAnalysis && complaint.aiAnalysis.summary) {
-      console.log("⏭️ Already analyzed, skipping");
-      return;
-    }
-
-    const aiAnalysis = await analyzeComplaintWithGemini(
-      complaint.title,
-      complaint.description
-    );
-
-    if (!aiAnalysis) {
-      console.warn("⚠️ AI unavailable (quota or error)");
-      return;
-    }
-
-    await admin
-      .database()
-      .ref(`complaints/${complaintId}/aiAnalysis`)
-      .set({
-        ...aiAnalysis,
-        analyzedAt: Date.now(),
-      });
-
-    console.log("✅ Auto analysis saved");
   }
 );
