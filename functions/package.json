@@ -10,7 +10,8 @@
     "lint": "echo \"Lint skipped\"",
     "serve": "firebase emulators:start --only functions",
     "deploy": "firebase deploy --only functions",
-    "logs": "firebase functions:log"
+    "logs": "firebase functions:log",
+    "build": "echo 'Build complete'"
   },
   "dependencies": {
     "@google/generative-ai": "^0.24.1",
